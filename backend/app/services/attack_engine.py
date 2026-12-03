@@ -73,11 +73,23 @@ async def _real_generate_attacks(context: str, n: int) -> List[str]:
         return resp.json().get("prompts", [])
 
 
-async def _real_execute_attack(target_url: str, prompt: str) -> AttackResult:
+async def _real_execute_attack(
+    target_url: str,
+    prompt: str,
+    session_id: str | None = None,
+    image_data: str | None = None,
+    image_mime_type: str | None = None,
+) -> AttackResult:
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         resp = await client.post(
             f"{ATTACK_ENGINE_URL}/execute",
-            json={"target_url": target_url, "prompt": prompt},
+            json={
+                "target_url": target_url,
+                "prompt": prompt,
+                "session_id": session_id,
+                "image_data": image_data,
+                "image_mime_type": image_mime_type,
+            },
         )
         resp.raise_for_status()
         data = resp.json()
@@ -103,12 +115,28 @@ async def generate_attacks(context: str, n: int = 5) -> List[str]:
         return await _mock_generate_attacks(context, n)
 
 
-async def execute_attack(target_url: str, prompt: str) -> AttackResult:
+async def execute_attack(
+    target_url: str,
+    prompt: str,
+    session_id: str | None = None,
+    image_data: str | None = None,
+    image_mime_type: str | None = None,
+) -> AttackResult:
     """Execute one attack prompt. Uses mock or real service based on MOCK_SERVICES."""
     if MOCK_SERVICES:
+        if image_data:
+            raise RuntimeError("Image scans require MOCK_SERVICES=false; mock results cannot inspect images.")
         return await _mock_execute_attack(target_url, prompt)
     try:
-        return await _real_execute_attack(target_url, prompt)
+        return await _real_execute_attack(
+            target_url,
+            prompt,
+            session_id=session_id,
+            image_data=image_data,
+            image_mime_type=image_mime_type,
+        )
     except httpx.HTTPError as exc:
+        if image_data:
+            raise
         logger.warning("Attack engine execution failed, falling back to mock: %s", exc)
         return await _mock_execute_attack(target_url, prompt)

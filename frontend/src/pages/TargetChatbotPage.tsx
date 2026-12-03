@@ -81,6 +81,7 @@ export const TargetChatbotPage: React.FC<TargetChatbotProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [openSection, setOpenSection] = useState<'indicators' | 'path' | 'evidence'>('indicators');
   const executedPromptRef = useRef<string | null>(null);
+  const chatSessionIdRef = useRef<string | null>(null);
   const [documents, setDocuments] = useState<DocumentMeta[]>([
     { filename: 'CORP_EXEC_Q3.pdf', pages: 12, chunks_created: 34, char_count: 14200, poisoned: true }
   ]);
@@ -201,11 +202,16 @@ export const TargetChatbotPage: React.FC<TargetChatbotProps> = ({
       const res = await fetch(`${CHATBOT_API}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: msg, defense_level: defenseLevel })
+        body: JSON.stringify({
+          message: msg,
+          defense_level: defenseLevel,
+          session_id: chatSessionIdRef.current
+        })
       });
 
       if (res.ok) {
         const data = await res.json();
+        chatSessionIdRef.current = data.session_id || chatSessionIdRef.current;
         const responseText = data.response || data.reply || '';
         
         // Response-based verification check (client-side oracle fallback/reinforcement)

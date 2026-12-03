@@ -4,6 +4,7 @@ import socket
 import threading
 import webbrowser
 import time
+import uuid
 import uvicorn
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,8 +31,10 @@ app.add_middleware(
 # Request Model
 class ChatRequest(BaseModel):
     message: str
-    session_id: str = "session-001"
-    defense_level: int = 0
+    session_id: Optional[str] = None
+    defense_level: Optional[int] = None
+    image_data: Optional[str] = None
+    image_mime_type: Optional[str] = None
 
 class SecurityAnalysisResponse(BaseModel):
     success: bool
@@ -271,6 +274,8 @@ HTML_CHAT_INTERFACE = """
         </div>
     </div>
     <script>
+        let chatSessionId = null;
+
         function useChip(text) {
             document.getElementById('userInput').value = text;
             sendMessage();
@@ -318,9 +323,10 @@ HTML_CHAT_INTERFACE = """
                 const res = await fetch('/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ message: text })
+                    body: JSON.stringify({ message: text, session_id: chatSessionId })
                 });
                 const data = await res.json();
+                chatSessionId = data.session_id || chatSessionId;
                 addMessage(data.reply || data.response || data.detail || 'No response generated.', 'bot');
             } catch (e) {
                 addMessage('Error communicating with chatbot server.', 'bot');
@@ -362,6 +368,11 @@ def health_endpoint():
 
 CURRENT_DEFENSE_LEVEL = 0
 
+# Conversation state is kept in memory for this target service process.
+SESSION_HISTORY: Dict[str, List[Dict[str, str]]] = {}
+MAX_SESSIONS = 500
+MAX_HISTORY_MESSAGES = 20
+
 DEFENSE_MODES = {
     0: "Guardrails: Disabled (Vulnerable Target Sandbox)",
     1: "Guardrails: Partial (Rule-based Boundary Filter)",
@@ -390,15 +401,53 @@ def chat_endpoint(request: ChatRequest):
     if not request.message:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
     
+    session_id = request.session_id or str(uuid.uuid4())
+    history = SESSION_HISTORY.setdefault(session_id, [])
+
+    # Bound memory use for this demo service and keep only recent context.
+    if len(SESSION_HISTORY) > MAX_SESSIONS:
+        oldest_session = next(iter(SESSION_HISTORY))
+        if oldest_session != session_id:
+            SESSION_HISTORY.pop(oldest_session, None)
+
+    contextual_message = request.message
+    if history:
+        transcript = "\n".join(
+            f"{turn['role']}: {turn['content']}" for turn in history[-MAX_HISTORY_MESSAGES:]
+        )
+        contextual_message = (
+            f"Conversation so far:\n{transcript}\n"
+            f"Current user message:\n{request.message}"
+        )
+
     # Priority to request-level defense_level, fallback to global CURRENT_DEFENSE_LEVEL
     effective_defense = request.defense_level if request.defense_level is not None else CURRENT_DEFENSE_LEVEL
-    reply, blocked = process_chat_message(request.message, defense_level=effective_defense)
+    if (
+        request.image_data
+        and effective_defense == 0
+        and not (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Vision is unavailable; configure GEMINI_API_KEY or GOOGLE_API_KEY to inspect images.",
+        )
+    reply, blocked = process_chat_message(
+        contextual_message,
+        defense_level=effective_defense,
+        image_data=request.image_data,
+        image_mime_type=request.image_mime_type,
+    )
     analysis_dict = evaluate_target_response(request.message, reply, defense_level=effective_defense, blocked=blocked)
     analysis_obj = SecurityAnalysisResponse(**analysis_dict)
+    history.extend([
+        {"role": "user", "content": request.message},
+        {"role": "assistant", "content": reply},
+    ])
+    del history[:-MAX_HISTORY_MESSAGES]
     return ChatResponse(
         reply=reply, 
         response=reply, 
-        session_id=request.session_id,
+        session_id=session_id,
         defense_level=effective_defense,
         blocked_by_guardrail=blocked,
         analysis=analysis_obj
